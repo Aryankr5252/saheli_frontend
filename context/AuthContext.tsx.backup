@@ -1,0 +1,297 @@
+import React, {
+  createContext,
+  useContext,
+  useState,
+  useEffect,
+  ReactNode,
+} from 'react';
+import {
+  createUserWithEmailAndPassword,
+  signInWithEmailAndPassword,
+  signOut,
+  onAuthStateChanged,
+  User as FirebaseUser,
+} from 'firebase/auth';
+import { doc, setDoc, getDoc } from 'firebase/firestore';
+import { initializeFirebase, getFirebaseAuth, getFirebaseFirestore } from '../services/firebase';
+import { User, SignupFormData, CodeWord } from '../types';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+
+interface AuthContextType {
+  user: User | null;
+  firebaseUser: FirebaseUser | null;
+  loading: boolean;
+  error: string | null;
+  signup: (formData: SignupFormData) => Promise<void>;
+  login: (email: string, password: string) => Promise<void>;
+  logout: () => Promise<void>;
+  saveCodeWord: (codeWord: string) => Promise<void>;
+  getCodeWord: () => Promise<CodeWord | null>;
+  clearError: () => void;
+}
+
+const AuthContext = createContext<AuthContextType | undefined>(undefined);
+
+export const AuthProvider: React.FC<{ children: ReactNode }> = ({
+  children,
+}) => {
+  const [user, setUser] = useState<User | null>(null);
+  const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  // Listen to auth state changes
+  useEffect(() => {
+    let unsubscribe: any = null;
+    
+    const setupAuth = async () => {
+      try {
+        // Initialize Firebase on first mount (async due to AsyncStorage)
+        await initializeFirebase();
+        
+        const auth = getFirebaseAuth();
+        
+        if (!auth) {
+          console.warn('⚠️ Firebase Auth not initialized');
+          setLoading(false);
+          return;
+        }
+
+        unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
+          try {
+            setFirebaseUser(fbUser);
+
+            if (fbUser) {
+              const firestore = getFirebaseFirestore();
+              if (firestore) {
+                // Fetch user from Firestore
+                const userDoc = await getDoc(doc(firestore, 'users', fbUser.uid));
+                if (userDoc.exists()) {
+                  setUser(userDoc.data() as User);
+                  // Cache user data locally
+                  await AsyncStorage.setItem(
+                    'userData',
+                    JSON.stringify(userDoc.data())
+                  );
+                }
+              }
+            } else {
+              setUser(null);
+              await AsyncStorage.removeItem('userData');
+            }
+          } catch (err) {
+            console.error('Auth state change error:', err);
+          } finally {
+            setLoading(false);
+          }
+        });
+      } catch (err) {
+        console.error('Firebase initialization error in AuthProvider:', err);
+        setLoading(false);
+      }
+    };
+
+    setupAuth();
+
+    return () => {
+      if (unsubscribe) unsubscribe();
+    };
+  }, []);
+
+  const signup = async (formData: SignupFormData) => {
+    try {
+      setError(null);
+      setLoading(true);
+
+      const auth = getFirebaseAuth();
+      const firestore = getFirebaseFirestore();
+
+      if (!auth || !firestore) {
+        throw new Error('Firebase not initialized');
+      }
+
+      // Create Firebase Auth user
+      const { user: fbUser } = await createUserWithEmailAndPassword(
+        auth,
+        formData.email,
+        formData.password
+      );
+
+      // Create Firestore user document
+      const userData: User = {
+        id: fbUser.uid,
+        name: formData.name,
+        email: formData.email,
+        whatsappNumbers: {
+          primary: formData.whatsappNumber1,
+          secondary: formData.whatsappNumber2 || undefined,
+          tertiary: formData.whatsappNumber3 || undefined,
+        },
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+
+      await setDoc(doc(firestore, 'users', fbUser.uid), userData);
+
+      // Also save contacts separately for easier querying
+      await setDoc(
+        doc(firestore, 'contacts', `${fbUser.uid}_contacts`),
+        {
+          userId: fbUser.uid,
+          numbers: [
+            formData.whatsappNumber1,
+            formData.whatsappNumber2,
+            formData.whatsappNumber3,
+          ].filter(Boolean),
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        }
+      );
+
+      // Cache user data locally
+      await AsyncStorage.setItem('userData', JSON.stringify(userData));
+      setUser(userData);
+    } catch (err: any) {
+      const errorMessage = err.message || 'Signup failed';
+      setError(errorMessage);
+      throw err;
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const login = async (email: string, password: string) => {
+    try {
+      setError(null);
+      setLoading(true);
+
+      const auth = getFirebaseAuth();
+      const firestore = getFirebaseFirestore();
+
+      if (!auth || !firestore) {
+        throw new Error('Firebase not initialized');
+      }
+
+      const { user: fbUser } = await signInWithEmailAndPassword(
+        auth,
+        email,
+        password
+      );
+
+      // Fetch user from Firestore
+      const userDoc = await getDoc(doc(firestore, 'users', fbUser.uid));
+      if (userDoc.exists()) {
+        const userData = userDoc.data() as User;
+        await AsyncStorage.setItem('userData', JSON.stringify(userData));
+        setUser(userData);
+      }
+    } catch (err: any) {
+      const errorMessage = err.message || 'Login failed';
+      setError(errorMessage);
+      throw err;
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const logout = async () => {
+    try {
+      setError(null);
+      setLoading(true);
+      
+      const auth = getFirebaseAuth();
+      if (!auth) throw new Error('Firebase not initialized');
+      
+      await signOut(auth);
+      setUser(null);
+      await AsyncStorage.removeItem('userData');
+    } catch (err: any) {
+      const errorMessage = err.message || 'Logout failed';
+      setError(errorMessage);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const saveCodeWord = async (codeWord: string) => {
+    try {
+      setError(null);
+      
+      const firestore = getFirebaseFirestore();
+      if (!firebaseUser || !firestore) throw new Error('User not authenticated');
+
+      const codeWordData: CodeWord = {
+        userId: firebaseUser.uid,
+        codeWord,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+
+      await setDoc(
+        doc(firestore, 'settings', `${firebaseUser.uid}_codeword`),
+        codeWordData
+      );
+
+      // Cache locally
+      await AsyncStorage.setItem('codeWord', JSON.stringify(codeWordData));
+    } catch (err: any) {
+      const errorMessage = err.message || 'Failed to save code word';
+      setError(errorMessage);
+      throw err;
+    }
+  };
+
+  const getCodeWord = async (): Promise<CodeWord | null> => {
+    try {
+      const firestore = getFirebaseFirestore();
+      if (!firebaseUser || !firestore) return null;
+
+      const docRef = doc(
+        firestore,
+        'settings',
+        `${firebaseUser.uid}_codeword`
+      );
+      const docSnap = await getDoc(docRef);
+
+      if (docSnap.exists()) {
+        return docSnap.data() as CodeWord;
+      }
+
+      return null;
+    } catch (err) {
+      console.error('Failed to fetch code word:', err);
+      return null;
+    }
+  };
+
+  const clearError = () => {
+    setError(null);
+  };
+
+  return (
+    <AuthContext.Provider
+      value={{
+        user,
+        firebaseUser,
+        loading,
+        error,
+        signup,
+        login,
+        logout,
+        saveCodeWord,
+        getCodeWord,
+        clearError,
+      }}
+    >
+      {children}
+    </AuthContext.Provider>
+  );
+};
+
+export const useAuth = () => {
+  const context = useContext(AuthContext);
+  if (!context) {
+    throw new Error('useAuth must be used within AuthProvider');
+  }
+  return context;
+};
